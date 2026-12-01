@@ -25,9 +25,12 @@ def ncdf(x: float) -> float:
     return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
 
 
-def fee_per_share(p: float) -> float:
+def fee_per_share(p: float, rate: Optional[float] = None) -> float:
+    """Taker fee per share. `rate` lets a variant use its own fee rate (variants.json "fee_rate");
+    None = config.TAKER_FEE_RATE, so every existing variant is unchanged."""
     p = min(max(float(p), 0.0), 1.0)
-    return config.TAKER_FEE_RATE * p * (1.0 - p)
+    r = config.TAKER_FEE_RATE if rate is None else float(rate)
+    return r * p * (1.0 - p)
 
 
 def p_up_model(spot: float, ptb: float, secs_left: float, annual_vol: float,
@@ -91,20 +94,20 @@ def size_bet(v: dict, edge: float, ask: float) -> tuple[float, float, str]:
     stake = min(stake, hard)
     shares = math.floor(stake / ask * 100) / 100
     # the $10 hard max covers the whole cost of the bet, including the taker fee
-    hard_shares = math.floor(hard / (ask + fee_per_share(ask)) * 100) / 100
+    hard_shares = math.floor(hard / (ask + fee_per_share(ask, v.get("fee_rate"))) * 100) / 100
     shares = min(shares, hard_shares)
     ml = v.get("max_loss_per_bet")
     if ml is not None:  # explicit worst-case loss per bet (a loss costs the whole stake + fee); holds even if max_stake is raised
         ml = min(float(ml), hard)
         stake = min(stake, ml)
-        shares = min(shares, math.floor(ml / (ask + fee_per_share(ask)) * 100) / 100)
+        shares = min(shares, math.floor(ml / (ask + fee_per_share(ask, v.get("fee_rate"))) * 100) / 100)
     if v.get("cap_incl_fee"):  # max_stake applies to cost PLUS fee, not just the shares' price
-        shares = min(shares, math.floor(float(v.get("max_stake", 5)) / (ask + fee_per_share(ask)) * 100) / 100)
+        shares = min(shares, math.floor(float(v.get("max_stake", 5)) / (ask + fee_per_share(ask, v.get("fee_rate"))) * 100) / 100)
     note = ""
     if shares + 1e-9 < config.MIN_ORDER_SHARES and v.get("round_up_to_min_shares"):
         need = config.MIN_ORDER_SHARES * ask
         ru_cap = min(float(v.get("max_round_up_usd", 0)), hard, float(v["max_loss_per_bet"]) if ml is not None else hard)
-        if need + config.MIN_ORDER_SHARES * fee_per_share(ask) <= ru_cap + 1e-9:
+        if need + config.MIN_ORDER_SHARES * fee_per_share(ask, v.get("fee_rate")) <= ru_cap + 1e-9:
             note = f"rounded ${stake:.2f} up to ${need:.2f} for the 5-share minimum"
             stake, shares = need, float(config.MIN_ORDER_SHARES)
     return stake, shares, note
@@ -254,7 +257,7 @@ def decide(name: str, v: dict, *, p_model: float, books: dict, secs_left: float,
     if book is None or book.best_ask is None:
         return D("skip", "no_ask", f"Nobody is selling {side} right now.", side=side, est_prob=est, **base)
     ask = float(book.best_ask)
-    fps = fee_per_share(ask)
+    fps = fee_per_share(ask, v.get("fee_rate"))
     edge = None if est is None else est - ask - fps
     kw = dict(side=side, est_prob=est, ask=ask, ask_size=book.best_ask_size, fee_ps=fps, edge=edge, **base)
     if not (float(v.get("min_ask", 0)) <= ask <= float(v.get("max_ask", 1))):

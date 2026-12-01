@@ -28,6 +28,7 @@ import polymarket
 import store
 import cashout
 import crowd
+import maker
 import maxprofit
 import ab_hedge
 import price_lag
@@ -765,6 +766,11 @@ def cycle(state: dict, accepting: bool) -> None:
     except Exception:  # noqa: BLE001
         _stats["errors"] += 1
         log.exception("cash-out check failed (continuing)")
+    try:
+        maker.check_fills(state, load_variants(), now, paper_fill)  # paper maker_control: honest trade-through fills
+    except Exception:  # noqa: BLE001
+        _stats["errors"] += 1
+        log.exception("maker fill check failed (continuing)")
     if not accepting:
         return
     try:
@@ -878,6 +884,9 @@ def cycle_tf(state: dict, tf: str, variants: dict, spot: float, now: float) -> N
                     lats = meta.get("latencies_ms") or {}
                     lat = max(lats.values()) if lats else None
                     d = sum_arb.decide(name, v, state=state, books=books, secs_left=secs_left, ws=ws, now=now, tf=tf, m=m, p_up=p_up, latency_ms=lat)
+                elif v.get("mode") == "maker":
+                    d = maker.decide(name, v, state=state, books=books, secs_left=secs_left, ws=ws, tf=tf, m=m, p_up=p_up, now=now,
+                                     spot=spot, ptb=ptb, ptb_src=ptb_src, vol=vol)
                 elif v.get("mode") in SCALE_MODES and _scale_open(name):
                     d = strategy.decide_scale_add(name, v, spos[name], books=books, secs_left=secs_left, spot=spot, ptb=ptb, now=now)
                     d.model_p_up = p_up

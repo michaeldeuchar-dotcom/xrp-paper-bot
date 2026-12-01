@@ -49,10 +49,11 @@ def fill_time(r):
 # 2026-11-20 23:59 UTC to 0.01 on all crypto except BTC 5m/15m Up/Down (0.05). The "real fee"
 # figures below re-price the fee on fills after that time; P&L is otherwise unchanged. ESTIMATE:
 # it does not count extra bets a lower fee would have allowed. Variants that already charge the
-# real rate (fee_rate column present) are left as they are.
+# real rate (a "fee_rate" in variants.json, e.g. late_lead / maker_control) are left as they are.
 OLD_FEE_RATE = 0.07
 FEE_SWITCH_UTC = datetime(2026, 11, 20, 23, 59, 0, tzinfo=ZoneInfo("UTC"))
 _EXIT_FEES = {}
+_OWN_RATE_VARIANTS = set()  # variants.json entries with their own "fee_rate" already charge the real rate
 
 
 def real_fee_rate(r):
@@ -65,6 +66,13 @@ def real_fee_rate(r):
 def load_exit_fees(run):
     """trade_id -> sell fee charged on early cash-outs (from cash_out_exits.csv)."""
     _EXIT_FEES.clear()
+    _OWN_RATE_VARIANTS.clear()
+    try:
+        import json
+        vj = json.load(open(os.path.join(ROOT, "variants.json")))
+        _OWN_RATE_VARIANTS.update(k for k, v in vj.items() if isinstance(v, dict) and "fee_rate" in v)
+    except Exception:
+        pass
     path = os.path.join(ROOT, "data", run, "cash_out_exits.csv")
     if not os.path.exists(path):
         return
@@ -82,7 +90,7 @@ def load_exit_fees(run):
 def real_pnl(r):
     """P&L of one settled row with the fee re-priced at the real current rate (estimate)."""
     pnl = float(r["pnl_usd"])
-    if (r.get("fee_rate") or "").strip():
+    if (r.get("fee_rate") or "").strip() or (r.get("variant") or "") in _OWN_RATE_VARIANTS:
         return pnl  # this variant already charges the real rate
     raw = (r.get("ts_fill_utc") or "").strip()
     try:
