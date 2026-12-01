@@ -44,6 +44,62 @@ def fill_time(r):
         return None
 
 
+# --- real-fee estimate (reporting only) ---
+# The bots charge themselves the old 0.07 taker-fee rate on every fill. Polymarket cut it at
+# 2026-11-20 23:59 UTC to 0.01 on all crypto except BTC 5m/15m Up/Down (0.05). The "real fee"
+# figures below re-price the fee on fills after that time; P&L is otherwise unchanged. ESTIMATE:
+# it does not count extra bets a lower fee would have allowed. Variants that already charge the
+# real rate (fee_rate column present) are left as they are.
+OLD_FEE_RATE = 0.07
+FEE_SWITCH_UTC = datetime(2026, 11, 20, 23, 59, 0, tzinfo=ZoneInfo("UTC"))
+_EXIT_FEES = {}
+
+
+def real_fee_rate(r):
+    coin = (r.get("slug") or "").split("-")[0].lower()
+    if coin == "btc" and (r.get("timeframe") or "") in ("5m", "15m"):
+        return 0.05
+    return 0.01
+
+
+def load_exit_fees(run):
+    """trade_id -> sell fee charged on early cash-outs (from cash_out_exits.csv)."""
+    _EXIT_FEES.clear()
+    path = os.path.join(ROOT, "data", run, "cash_out_exits.csv")
+    if not os.path.exists(path):
+        return
+    try:
+        with open(path, newline="") as f:
+            for e in csv.DictReader(f):
+                try:
+                    _EXIT_FEES[e["trade_id"]] = _EXIT_FEES.get(e["trade_id"], 0.0) + float(e.get("exit_fee_usd") or 0)
+                except (KeyError, TypeError, ValueError):
+                    pass
+    except Exception:
+        pass
+
+
+def real_pnl(r):
+    """P&L of one settled row with the fee re-priced at the real current rate (estimate)."""
+    pnl = float(r["pnl_usd"])
+    if (r.get("fee_rate") or "").strip():
+        return pnl  # this variant already charges the real rate
+    raw = (r.get("ts_fill_utc") or "").strip()
+    try:
+        t = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if t.tzinfo is None:
+            t = t.replace(tzinfo=ZoneInfo("UTC"))
+    except ValueError:
+        return pnl
+    if t < FEE_SWITCH_UTC:
+        return pnl
+    keep = real_fee_rate(r) / OLD_FEE_RATE
+    fee = float(r.get("fee_usd") or 0)
+    if r.get("outcome") == "sold_early":
+        fee += _EXIT_FEES.get(r.get("trade_id"), 0.0)
+    return pnl + fee * (1.0 - keep)
+
+
 def money(x):
     return ("-" if x < 0 else "+") + f"${abs(x):,.2f}"
 
@@ -60,6 +116,7 @@ def stats(rows):
     early_pnl = sum(float(r["pnl_usd"]) for r in early)
     return dict(at_risk=at_risk, n=len(rows), settled=len(res), wins=len(wins), losses=len(res) - len(wins), early=len(early), early_pnl=early_pnl,
                 open=sum(1 for r in rows if r.get("status") == "open"), pnl=sum(pnl), staked=staked,
+                pnl_real=sum(real_pnl(r) for r in res),
                 best=best, worst=worst)
 
 
@@ -69,7 +126,8 @@ def describe(label, s):
     wr = f"{s['wins'] / s['settled']:.0%}" if s["settled"] else "n/a"
     roi = f", {s['pnl'] / s['staked']:+.0%} on ${s['staked']:.2f} bet" if s["staked"] else ""
     out = [f"  {label}: {s['n']} bets — {s['wins']} won, {s['losses']} lost, {s['open']} still open "
-           f"(win rate {wr})." + (f" ${s['at_risk']:.2f} riding on open bets." if s["open"] else "") + f" Net fake P&L {money(s['pnl'])}{roi}."]
+           f"(win rate {wr})." + (f" ${s['at_risk']:.2f} riding on open bets." if s["open"] else "") + f" Net fake P&L {money(s['pnl'])}{roi}."
+           + (f" At real fee (estimate): {money(s['pnl_real'])}." if s["settled"] and abs(s["pnl_real"] - s["pnl"]) >= 0.005 else "")]
     if s.get("early"):
         out.append(f"    {s['early']} of those were sold early (cash-out) for {money(s['early_pnl'])}.")
     for tag, r in (("Biggest win", s["best"]), ("Biggest loss", s["worst"])):
@@ -407,6 +465,17 @@ def grade_finalist(name, rows):
         except (TypeError, ValueError):
             continue
         settled.append((r, pnl))
+    official = _grade_core(settled, lambda r, pnl: pnl)
+    real = _grade_core(settled, lambda r, pnl: real_pnl(r))
+    real.update(name=name)
+    official["real"] = real
+    official["name"] = name
+    return official
+
+
+def _grade_core(settled, value):
+    """Grade settled (row, pnl) pairs using value(row, pnl) as each bet's P&L."""
+    settled = [(r, value(r, p)) for r, p in settled]
     n = len(settled)
     wins = sum(1 for r, _ in settled if r.get("won") == "1")
     net = sum(p for _, p in settled)
@@ -449,7 +518,7 @@ def grade_finalist(name, rows):
     else:
         verdict = "FAIL"
     return dict(
-        name=name, n=n, wins=wins, win_pct=win_pct, net=net,
+        n=n, wins=wins, win_pct=win_pct, net=net,
         worst_day=worst_day, worst_pnl=worst_pnl,
         half_n=half_n, half_pnl=half_pnl, half_evaluable=half_evaluable,
         half_started=half_started, checks=checks, verdict=verdict,
@@ -527,6 +596,22 @@ def print_scorecard(run):
     failed = sum(1 for g in grades if g["verdict"] == "FAIL")
     print(f"\n  {passed} PASS, {not_yet} NOT YET, {failed} FAIL, of {len(grades)} finalist(s). "
           "Nothing here is a green light for real money until the verdict is PASS.")
+    print()
+    print("  For information only - same bar, P&L re-priced at the REAL current taker fee (estimate):")
+    print("  Polymarket cut the crypto fee rate from 0.07 to 0.01 (BTC 5m/15m: 0.05) at Nov 20, 2026 23:59 UTC;")
+    print("  the bots still charge themselves 0.07. This does not count extra bets a lower fee would have allowed.")
+    print("  The official verdict above is the one that counts.")
+    print()
+    real = []
+    for g in grades:
+        rg = dict(g["real"])
+        rg["label"] = g["label"]
+        real.append(rg)
+    print(format_scorecard_table(real))
+    rp = sum(1 for g in real if g["verdict"] == "PASS")
+    rn = sum(1 for g in real if g["verdict"] == "NOT YET")
+    rf = sum(1 for g in real if g["verdict"] == "FAIL")
+    print(f"\n  At real fee (info only): {rp} PASS, {rn} NOT YET, {rf} FAIL.")
 
 
 def main():
@@ -538,6 +623,7 @@ def main():
     ap.add_argument("--scorecard", action="store_true",
                     help="print only the real-money scorecard for the configured finalists (fake money; reporting only)")
     a = ap.parse_args()
+    load_exit_fees(a.run)
     if a.scorecard:
         now = datetime.now(PT)
         print(f"Paper (fake money) results as of {now:%a %b %d, %I:%M %p} PT")
@@ -577,6 +663,7 @@ def main():
     except Exception:
         pass
     table = []
+    today_total = today_total_real = 0.0
     for name, rows in data.items():
         if since:
             rows = [r for r in rows if (fill_time(r) or now) >= since]
@@ -595,6 +682,9 @@ def main():
         print(describe("Since start" if not since else "In this period", s_all))
         print()
         table.append((name, s_all))
+        if name not in {"auto_pick", "bankroll_20", "max_profit"}:
+            today_total += s_today["pnl"]
+            today_total_real += s_today["pnl_real"]
     if any(n.startswith("ab_hedge") for n, _ in table) or os.path.exists(os.path.join(ROOT, "data", a.run, "ab_hedge_pairs.csv")):
         print(ab_hedge_line(a.run))
     if any(n.startswith("price_lag") for n, _ in table) or os.path.exists(os.path.join(ROOT, "data", a.run, "price_lag_trades.csv")):
@@ -604,13 +694,14 @@ def main():
         print()
     if len(table) > 1:
         print("Comparison (best to worst by net fake P&L):")
-        print(f"  {'variant':<26}{'bets':>5}{'won':>5}{'lost':>5}{'open':>5}{'win%':>6}{'bet $':>9}{'net P&L':>10}{'return':>8}")
+        print(f"  {'variant':<26}{'bets':>5}{'won':>5}{'lost':>5}{'open':>5}{'win%':>6}{'bet $':>9}{'net P&L':>10}{'return':>8}{'real fee*':>11}")
         for name, s in sorted(table, key=lambda t: -t[1]["pnl"]):
             wr = f"{s['wins'] / s['settled']:.0%}" if s["settled"] else "-"
             roi = f"{s['pnl'] / s['staked']:+.0%}" if s["staked"] else "-"
-            print(f"  {name:<26}{s['n']:>5}{s['wins']:>5}{s['losses']:>5}{s['open']:>5}{wr:>6}{s['staked']:>9.2f}{money(s['pnl']):>10}{roi:>8}")
+            print(f"  {name:<26}{s['n']:>5}{s['wins']:>5}{s['losses']:>5}{s['open']:>5}{wr:>6}{s['staked']:>9.2f}{money(s['pnl']):>10}{roi:>8}{money(s['pnl_real']):>11}")
         skip = {"auto_pick", "bankroll_20", "max_profit"}
         total = sum(s["pnl"] for n, s in table if n not in skip)
+        total_real = sum(s["pnl_real"] for n, s in table if n not in skip)
         extras = []
         if any(n == "auto_pick" for n, _ in table):
             extras.append("auto_pick left out because it only copies the others' bets")
@@ -621,6 +712,9 @@ def main():
         print("  Note: auto_pick and bankroll_20 still rank and follow only the original 5-minute hold-to-settlement strategies; cash-out, 15-minute, crowd, max_profit, ab_hedge, price_lag, and sum_arb variants are scored separately and are not in that ranking.")
         print(f"\n  All variants together: {money(total)} (each variant is a separate fake account"
               + (("; " + "; ".join(extras)) if extras else "") + ").")
+        print(f"  At real fee (estimate): {money(total_real)}. Today, all variants together: {money(today_total)}; at real fee {money(today_total_real)}.")
+        print("  * real fee = the fee re-priced at Polymarket's current rate (0.01 SOL/ETH/XRP; 0.05 BTC 5m/15m) for fills after"
+              " Nov 20, 2026 23:59 UTC. Estimate only: it does not count extra bets a lower fee would have allowed.")
 
     if not a.file:
         print()
